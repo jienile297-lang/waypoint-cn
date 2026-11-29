@@ -17,6 +17,7 @@ sealed record ImportRow(int Line, string Number, string Text, string Note, PackI
 public partial class ItemImportWindow : FormWindow
 {
     readonly CrafterCatalog _catalog;
+    readonly CrafterLanguage? _display;
     readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(250) };
     int _version;
     ImportedItem? _read;
@@ -24,9 +25,10 @@ public partial class ItemImportWindow : FormWindow
     /// <summary>The item to open, once Add was pressed.</summary>
     internal ImportedItem? Imported { get; private set; }
 
-    internal ItemImportWindow(Window owner, CrafterCatalog catalog, string text)
+    internal ItemImportWindow(Window owner, CrafterCatalog catalog, string text, CrafterLanguage? display = null)
     {
         _catalog = catalog;
+        _display = display;
         InitializeComponent();
         Owner = owner;
         _timer.Tick += async (_, _) => await Read();
@@ -62,7 +64,7 @@ public partial class ItemImportWindow : FormWindow
         Show(L.Text("Reading …"), "Shell.TextSecondary", PackIconKind.InformationOutline);
         var (read, error) = await Task.Run<(ImportedItem?, ImportException?)>(() =>
         {
-            try { return (ItemImport.Read(text, _catalog), null); }
+            try { return (ItemImport.Read(text, _catalog, _display), null); }
             catch (ImportException e) { return (null, e); }
         });
         if (version != _version || !IsLoaded) return;

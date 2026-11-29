@@ -178,8 +178,22 @@ sealed class CrafterCatalog
     internal static StatDescription ParseDescription(JsonElement e) => new(
         [.. e.GetProperty("stats").EnumerateArray().Select(s => s.GetString()!)],
         [.. e.GetProperty("variants").EnumerateArray().Select(v => new DescriptionVariant(
-            [.. v.GetProperty("when").EnumerateArray().Select(w => w.GetString()!)], Str(v, "text"),
+            [.. v.GetProperty("when").EnumerateArray().Select(w => w.GetString()!)], Text(Str(v, "text")),
             [.. v.GetProperty("handlers").EnumerateArray().Select(h => (h[0].GetString()!, h[1].GetInt32()))]))]);
+
+    /// <summary>
+    /// A description's text without the client's drawing markup. An imported client's descriptions keep it
+    /// ("格挡几率提高 <DF3>{{12%}}"), which the app shows as it is: only the value inside the braces is the text.
+    /// </summary>
+    internal static string Text(string text) =>
+        ColourTag.Replace(Braces.Replace(DoubleBraces.Replace(text, "${value}"), "${value}"), "");
+
+    static readonly System.Text.RegularExpressions.Regex DoubleBraces = new(
+        @"<[A-Za-z]{1,4}\d*>\s*\{\{(?<value>.*?)\}\}", System.Text.RegularExpressions.RegexOptions.Compiled);
+    static readonly System.Text.RegularExpressions.Regex Braces = new(
+        @"<[A-Za-z]{1,4}\d*>\s*\{(?<value>.*?)\}", System.Text.RegularExpressions.RegexOptions.Compiled);
+    static readonly System.Text.RegularExpressions.Regex ColourTag = new(
+        @"</?[A-Za-z]{1,4}\d*>", System.Text.RegularExpressions.RegexOptions.Compiled);
 
     /// <summary>One of a base's "enchants": {"id", "values", "ranges": [[min, max] …]}.</summary>
     static CraftEnchant Enchant(JsonElement e) => new(Str(e, "id"),

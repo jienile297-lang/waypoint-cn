@@ -1,0 +1,9 @@
+# The crafter's translation catalog is one JSON object per line and is read line by line: keep it LF.
+*.jsonl text eol=lf
+
+# Windows sources in this repository are CRLF in the upstream tree; leave them alone.
+*.cs   text
+*.xaml text
+*.resx text
+*.csproj text
+*.md   text

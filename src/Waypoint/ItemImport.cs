@@ -50,35 +50,145 @@ static class ItemImport
     static readonly Regex Number = new(@"[+-]?\d+(?:\.\d+)?", RegexOptions.Compiled);
     static readonly Regex Range = new(@"([+-]?)\((-?\d+(?:\.\d+)?)-(-?\d+(?:\.\d+)?)\)", RegexOptions.Compiled);
     static readonly Regex Tag = new(@"^\{([^}]*)\}", RegexOptions.Compiled);
-    static readonly Regex Field = new(@"^([A-Za-z][A-Za-z ]*):\s*(.*)$", RegexOptions.Compiled);
+    // A field's label is letters, or Chinese: the game's own labels in a Chinese client ("物品类别", "稀 有 度"), and in
+    // the trade site's copy ("物品类别: 戒指"). The value is what follows the colon, half or full width. A Chinese label is
+    // padded with spaces ("稀 有 度"), which the Latin block covers, so both scripts fit one class.
+    static readonly Regex Field = new(@"^((?:\p{IsCJKUnifiedIdeographs}|\p{IsBasicLatin}){1,24}?)[:：]\s*(.*)$", RegexOptions.Compiled);
     // The game's Ctrl+Alt+C: a modifier's header, and a value with its tier's range ("105(100-114)", "10(10)").
     static readonly Regex Header = new(@"^\{\s*(?<kind>[^""(—}]+?)\s*(?:""(?<affix>[^""]*)"")?\s*(?:\((?<grade>[^)]*)\))?\s*(?:—[^}]*)?\}$", RegexOptions.Compiled);
     static readonly Regex GameValue = new(@"([+-]?)(\d+(?:\.\d+)?)\((-?\d+(?:\.\d+)?)(?:-(-?\d+(?:\.\d+)?))?\)", RegexOptions.Compiled);
-    // The game's plain Ctrl+C marks a line's kind after it.
+    // The game's plain Ctrl+C marks a line's kind after it; a Chinese client words it in Chinese.
     static readonly Regex Marker = new(@"\s+\((implicit|crafted|enchant|fractured|scourge)\)$", RegexOptions.Compiled);
+    static readonly Regex ChineseMarker = new(@"\s*[（(](?:隐式|固定|工艺|附魔|已破裂|灾魇)[)）]\s*$", RegexOptions.Compiled);
+    // The client's own drawing markup around a modifier's numbers ("格挡几率提高 <DF3>{{12%}}"), which a Chinese client
+    // and the trade site's copy both carry: the tag is what colour it is drawn in, the braces the value. A name with an
+    // internal id in front of its words ("[PhysicalThorns|Physical Thorns]") is the words after the bar.
+    static readonly Regex Markup = new(@"<[A-Za-z]{1,4}\d*>\s*\{\{(.*?)\}\}", RegexOptions.Singleline | RegexOptions.Compiled);
+    static readonly Regex ChineseMarkup = new(@"<[A-Za-z]{1,4}\d*>\s*\{(.*?)\}", RegexOptions.Singleline | RegexOptions.Compiled);
+    static readonly Regex ColourTag = new(@"</?[A-Za-z]{1,4}\d*>", RegexOptions.Compiled);
+    static readonly Regex InternalId = new(@"\[[^\]|]*\|([^\]]*)\]", RegexOptions.Compiled);
+
+    /// <summary>
+    /// The wordings the trade site prints and the client does not, mapped to the client's own. The trade site is older
+    /// than the client it serves: it still says "法术暴击几率提高" where 3.29's client says "法术暴击率提高", and it writes
+    /// "出售获得通货" where the client says nothing at all. A line is translated word for word before it is matched, so
+    /// one wording of a modifier still finds the one mod behind it.
+    /// </summary>
+    static readonly (string Site, string Client)[] Wording =
+    [
+        ("暴击几率", "暴击率"),
+        ("暴击加成", "暴击伤害加成"),
+    ];
+
+    /// <summary>The lines a Chinese copy carries that say nothing about the item: the trade site's own footer.</summary>
+    static readonly string[] ChineseInstructions = ["出售获得通货", "非绑定", "已绑定", "物品已绑定"];
+
+    static string Worded(string line)
+    {
+        foreach (var (site, client) in Wording)
+            if (!string.Equals(site, client, StringComparison.Ordinal)) line = line.Replace(site, client, StringComparison.Ordinal);
+        return line;
+    }
 
     static readonly string[] Influences = ["shaper", "elder", "crusader", "redeemer", "hunter", "warlord"];
     static readonly string[] Instructions = ["Right click", "Place into", "Note:", "Travel to", "Can only"];
 
-    /// <summary>The item in the text; an <see cref="ImportException"/> says why there is none.</summary>
-    public static ImportedItem Read(string text, CrafterCatalog catalog)
+    /// <summary>
+    /// The labels a Chinese client and the trade site's copy use, by the English label the import knows. The trade site
+    /// copies the game's own wording, so one table serves both; a label is compared without its spaces, because the game
+    /// pads a two-character label ("稀 有 度").
+    /// </summary>
+    static readonly Dictionary<string, string> ChineseLabels = new(StringComparer.Ordinal)
     {
+        ["物品类别"] = "Item Class",
+        ["稀 有 度"] = "Rarity",
+        ["稀有度"] = "Rarity",
+        ["物品等级"] = "Item Level",
+        ["品 质"] = "Quality",
+        ["品质"] = "Quality",
+        ["插 槽"] = "Sockets",
+        ["插槽"] = "Sockets",
+    };
+
+    /// <summary>A rarity in the words a Chinese client prints it in.</summary>
+    static readonly Dictionary<string, string> ChineseRarities = new(StringComparer.Ordinal)
+    {
+        ["普通"] = "normal",
+        ["魔法"] = "magic",
+        ["稀有"] = "rare",
+        ["传奇"] = "unique",
+        ["传 奇"] = "unique",
+        ["圣物"] = "relic",
+    };
+
+    /// <summary>The item states a Chinese client names, by the English state.</summary>
+    static readonly Dictionary<string, string> ChineseStates = new(StringComparer.Ordinal)
+    {
+        ["已腐化"] = "corrupted",
+        ["已复制"] = "mirrored",
+        ["已分裂"] = "split",
+        ["已合成"] = "synthesised",
+        ["塑界者物品"] = "shaper",
+        ["裂界者物品"] = "elder",
+        ["圣战者物品"] = "crusader",
+        ["救赎者物品"] = "redeemer",
+        ["狩猎者物品"] = "hunter",
+        ["督军物品"] = "warlord",
+    };
+
+    /// <summary>The label a line opens with, or "" when the line is no field.</summary>
+    static string Label(string line) => Field.Match(line) is { Success: true } field ? field.Groups[1].Value : "";
+
+    /// <summary>A field's label as the import knows it: the English one, or the Chinese one's English.</summary>
+    static string Labelled(string label)
+    {
+        string tight = label.Replace(" ", "");
+        if (ChineseLabels.TryGetValue(tight, out string? english)) return english;
+        return label.Trim();
+    }
+
+    /// <summary>A rarity's English word: what a Chinese client printed, or the text as it is.</summary>
+    static string Rarity(string value)
+    {
+        string tight = value.Replace(" ", "").ToLowerInvariant();
+        return ChineseRarities.TryGetValue(tight, out string? english) ? english : tight;
+    }
+
+    /// <summary>The Chinese translations, loaded once: a copy taken from a Chinese client is read in them whatever the
+    /// app is set to, since the text is Chinese and the Gateway's own descriptions are English.</summary>
+    static (CrafterCatalog Catalog, CrafterLanguage Language)? _chinese;
+    static CrafterLanguage Chinese(CrafterCatalog catalog)
+    {
+        if (_chinese is not { } cached || cached.Catalog != catalog) _chinese = (catalog, CrafterLanguage.Load(catalog, "zh-CN"));
+        return _chinese.Value.Language;
+    }
+
+    /// <summary>The item in the text; an <see cref="ImportException"/> says why there is none.</summary>
+    /// <param name="display">The words the text is in, when it is not the Gateway's own English. Null reads it in
+    /// whichever language the text is written in.</param>
+    public static ImportedItem Read(string text, CrafterCatalog catalog, CrafterLanguage? display = null)
+    {
+        // The text says which words it was copied in, not the app's language: a Chinese copy in an English app, and the
+        // other way round, must both read as what they are, or every modifier line fails to match.
+        bool chineseText = text.Any(c => c is >= '\u4e00' and <= '\u9fff');
+        if (chineseText) display = Chinese(catalog);
+        else if (display is { HasDescriptions: true }) display = null;
+        Func<string, StatDescription?> describe = display is { HasDescriptions: true } ? display.Description : catalog.Description;
         var source = text.ReplaceLineEndings("\n").Split('\n');
         var notes = new (ImportStatus Status, string? Note)[source.Length];
-        string Line(int i) => source[i].Trim();
+        string Line(int i) => Worded(Plain(source[i].Trim()));
         void Note(int i, ImportStatus status, string note = "") => notes[i] = (status, note);
 
         int at = 0;
         while (at < source.Length && Line(at).Length == 0) at++;
         if (at >= source.Length) throw new ImportException(NoItem);
-        bool game = Line(at).StartsWith("Item Class:", StringComparison.OrdinalIgnoreCase) || source.Any(l => l.Trim() == "--------");
-        if (Line(at).StartsWith("Item Class:", StringComparison.OrdinalIgnoreCase)) Note(at++, ImportStatus.Used, L.Text("Item class"));
-
+        bool game = Labelled(Label(Line(at))) == "Item Class" || source.Any(l => l.Trim() == "--------");
+        if (Labelled(Label(Line(at))) == "Item Class") Note(at++, ImportStatus.Used, L.Text("Item class"));
         // PoB writes no rarity for a unique from its list.
         string rarity = "unique";
-        if (at < source.Length && Line(at).StartsWith("Rarity:", StringComparison.OrdinalIgnoreCase))
+        if (at < source.Length && Labelled(Label(Line(at))) == "Rarity")
         {
-            rarity = Line(at)["Rarity:".Length..].Trim().ToLowerInvariant();
+            rarity = Rarity(Field.Match(Line(at))!.Groups[2].Value);
             Note(at++, ImportStatus.Used, L.Text("Rarity"));
         }
         else if (game) throw new ImportException(NoItem, at);
@@ -93,7 +203,9 @@ static class ItemImport
             Note(at++, ImportStatus.Used, L.Text("Name"));
         }
         string baseLine = Line(at);
-        var b = FindBase(catalog, baseLine) ?? throw new ImportException(L.Text("This Gateway has no base for \"{0}\".", baseLine), at);
+        // A base copied in Chinese is named in the crafter's display language, not as the Gateway words it.
+        var b = FindBase(catalog, baseLine) ?? display?.BaseNamed(baseLine)
+            ?? throw new ImportException(L.Text("This Gateway has no base for \"{0}\".", baseLine), at);
         Note(at++, ImportStatus.Used, L.Text("Base: {0}", b.Name));
 
         var item = new CraftedItem { Base = b.Id, Rarity = rarity, Sockets = null };
@@ -110,7 +222,7 @@ static class ItemImport
                 Note(i, ImportStatus.Used, L.Text("State"));
                 return true;
             }
-            if (line.Equals("Unidentified", StringComparison.OrdinalIgnoreCase))
+            if (line.Equals("Unidentified", StringComparison.OrdinalIgnoreCase) || line == "无法识别")
             {
                 item.Identified = false;
                 Note(i, ImportStatus.Used, L.Text("State"));
@@ -118,7 +230,7 @@ static class ItemImport
             }
             if (Field.Match(line) is not { Success: true } field) return false;
             string value = field.Groups[2].Value.Trim();
-            switch (field.Groups[1].Value)
+            switch (Labelled(field.Groups[1].Value))
             {
                 case "Item Level":
                     levelGiven = Math.Clamp(Int(value), 1, 100);
@@ -167,11 +279,13 @@ static class ItemImport
                 }
                 if (!modifiers)
                 {
-                    if (Take(at, line) && line.StartsWith("Item Level:", StringComparison.OrdinalIgnoreCase)) levelSection = true;
+                    if (Take(at, line) && Labelled(Label(line)) == "Item Level") levelSection = true;
                     continue;
                 }
-                // Reminder text, and what to do with the item.
-                if ((line.StartsWith('(') && line.EndsWith(')')) || Instructions.Any(s => line.StartsWith(s, StringComparison.OrdinalIgnoreCase))) continue;
+                // Reminder text, and what to do with the item ("右键点击…" on a Chinese client).
+                if ((line.StartsWith('(') && line.EndsWith(')')) || line.StartsWith('（') && line.EndsWith('）')
+                    || Instructions.Any(s => line.StartsWith(s, StringComparison.OrdinalIgnoreCase)) || line.StartsWith("右键点击")
+                    || ChineseInstructions.Any(s => line.StartsWith(s, StringComparison.Ordinal))) continue;
                 if (Take(at, line)) continue;
                 bool isImplicit = kind?.Contains("Implicit", StringComparison.OrdinalIgnoreCase) == true;
                 bool crafted = kind?.Contains("Crafted", StringComparison.OrdinalIgnoreCase) == true;
@@ -182,6 +296,15 @@ static class ItemImport
                     isImplicit |= marker.Groups[1].Value == "implicit";
                     crafted |= marker.Groups[1].Value == "crafted";
                     enchant |= marker.Groups[1].Value == "enchant";
+                }
+                else if (ChineseMarker.Match(line) is { Success: true } chinese)
+                {
+                    // The same marker as a Chinese client words it: 隐式 for an implicit, 工艺 for a crafted modifier.
+                    line = line[..chinese.Index];
+                    string kindWord = chinese.Value.Trim('（', '(', ')', '）');
+                    isImplicit |= kindWord is "隐式" or "固定";
+                    crafted |= kindWord == "工艺";
+                    enchant |= kindWord == "附魔";
                 }
                 string values = GameValue.Replace(line, m => m.Groups[1].Value + m.Groups[2].Value);
                 string? ranges = GameValue.IsMatch(line)
@@ -200,7 +323,7 @@ static class ItemImport
                 if (implicitCount < 0)
                 {
                     // Before "Implicits: N" every line is a field; what the crafter does not take is skipped.
-                    if (Field.Match(line) is { Success: true } field && field.Groups[1].Value == "Implicits") implicitCount = Math.Max(0, Int(field.Groups[2].Value));
+                    if (Field.Match(line) is { Success: true } field && Labelled(field.Groups[1].Value) == "Implicits") implicitCount = Math.Max(0, Int(field.Groups[2].Value));
                     else Take(at, line);
                     continue;
                 }
@@ -220,7 +343,7 @@ static class ItemImport
         var enchantLines = lines.Where(l => l.Enchant).ToList();
         ModLine? Reads(string text) => enchantLines.FirstOrDefault(l => string.Equals(l.Text.Trim(), text, StringComparison.OrdinalIgnoreCase));
         foreach (var enchant in enchants)
-            if (catalog.Mods.GetValueOrDefault(enchant.Id) is { } mod && Worded(catalog, b, enchant, mod, enchantLines) is var (line, values))
+            if (catalog.Mods.GetValueOrDefault(enchant.Id) is { } mod && Worded(catalog, describe, b, enchant, mod, enchantLines) is var (line, values))
             {
                 enchant.Values = values;
                 enchantLines.Remove(line);
@@ -247,7 +370,7 @@ static class ItemImport
             foreach (var (_, id) in cluster.Sockets)
                 if (socket >= 0 && enchants[socket].Id != id && catalog.Mods.GetValueOrDefault(id) is { } other
                     && other.Stats.Select(s => Math.Max(s.Min, s.Max)).ToList() is var top
-                    && catalog.Lines(other, top).Where(l => l.Length > 0).ToList() is [{ } worded] && Reads(worded) is { } l)
+                    && Words(describe, other, top).Where(l => l.Length > 0).ToList() is [{ } worded] && Reads(worded) is { } l)
                 {
                     enchants[socket] = new CraftedMod { Id = id, Section = "enchant", Values = top };
                     enchantLines.Remove(l);
@@ -259,6 +382,20 @@ static class ItemImport
         var pools = b.Pools.ToDictionary(p => p.Key, p => catalog.Pool(b, p.Key, enchants).Select(m => m.Id).ToHashSet(StringComparer.Ordinal));
         HashSet<string> Pool(string key) => pools.GetValueOrDefault(key) ?? [];
         var baseImplicits = b.Implicits.ToHashSet(StringComparer.Ordinal);
+        // A plain Ctrl+C leaves out "(implicit)", which the game only adds with Ctrl+Alt+C, and the trade site's copy has
+        // no marker at all: a line the base words itself among its own implicits is one. An explicit modifier worded the
+        // same as a base implicit is not a thing, so the wording alone tells them apart.
+        if (b.Implicits.Count > 0)
+            for (int i = 0; i < lines.Count; i++)
+            {
+                var line = lines[i];
+                if (line.Implicit || line.Crafted || line.Enchant) continue;
+                if (b.Implicits.Any(id => catalog.Mods.GetValueOrDefault(id) is { } mod
+                    && Words(describe, mod, [.. mod.Stats.Select(s => Math.Max(s.Min, s.Max))])
+                        .Where(w => w.Length > 0).Select(w => ShapeOf(w).Words)
+                        .Any(words => string.Equals(words, line.Shape.Words, StringComparison.OrdinalIgnoreCase))))
+                    lines[i] = line with { Implicit = true };
+            }
         // The game's header names the affix and whether it is a prefix or a suffix.
         static int Hint(CraftMod mod, ModLine line) =>
             (line.Affix is { Length: > 0 } affix && !string.Equals(affix, mod.Name, StringComparison.OrdinalIgnoreCase) ? 20 : 0)
@@ -266,10 +403,10 @@ static class ItemImport
 
         // An enchantment line the base's own enchantments took is done; the others are told they are left out.
         bool Left(ModLine l) => !l.Enchant || enchantLines.Contains(l);
-        Match(catalog, [.. lines.Where(l => l.Implicit && Left(l))], "implicit", mods, Note, (mod, line) =>
+        Match(catalog, describe, [.. lines.Where(l => l.Implicit && Left(l))], "implicit", mods, Note, (mod, line) =>
             (baseImplicits.Contains(mod.Id) ? 1 : Pool("corrupted").Contains(mod.Id) ? 2 : Pool("eldritch").Contains(mod.Id) ? 3
             : mod.Generation is 3 or 5 or 28 or 29 ? 4 : 5) + Hint(mod, line));
-        Match(catalog, [.. lines.Where(l => !l.Implicit && Left(l))], "explicit", mods, Note, (mod, line) =>
+        Match(catalog, describe, [.. lines.Where(l => !l.Implicit && Left(l))], "explicit", mods, Note, (mod, line) =>
             (ids.ContainsKey(mod.Id) ? 0
             : line.Crafted && Pool("crafted").Contains(mod.Id) ? 1
             : Pool("pool").Contains(mod.Id) ? 2
@@ -308,7 +445,7 @@ static class ItemImport
 
     /// <summary>The line that words one of the base's enchantments, with the values that give its numbers: the ones a new
     /// item has, or one of them anywhere in the range the base gives it. Null when no line does.</summary>
-    static (ModLine Line, List<int> Values)? Worded(CrafterCatalog catalog, CraftBase b, CraftedMod enchant, CraftMod mod, List<ModLine> lines)
+    static (ModLine Line, List<int> Values)? Worded(CrafterCatalog catalog, Func<string, StatDescription?> describe, CraftBase b, CraftedMod enchant, CraftMod mod, List<ModLine> lines)
     {
         var tries = new List<List<int>> { enchant.Values };
         for (int s = 0; s < enchant.Values.Count && s < mod.Stats.Count; s++)
@@ -319,7 +456,7 @@ static class ItemImport
         }
         foreach (var values in tries)
         {
-            if (catalog.Lines(mod, values).Where(l => l.Length > 0).ToList() is not [var text]) continue;
+            if (Words(describe, mod, values).Where(l => l.Length > 0).ToList() is not [var text]) continue;
             var shape = ShapeOf(text);
             if (lines.FirstOrDefault(l => Same(shape, l.Shape) && shape.Numbers.SequenceEqual(l.Shape.Numbers)) is { } line) return (line, values);
         }
@@ -333,23 +470,47 @@ static class ItemImport
     static string Describe(CraftMod mod, bool outside) =>
         string.Join(" · ", new[] { mod.Name, mod.Id, outside ? L.Text("values outside its tier") : "" }.Where(s => s.Length > 0));
 
+    /// <summary>
+    /// The lines a mod is worded with in the language the item was copied in, and without the client's drawing markup:
+    /// a Chinese description keeps its colour tags ("格挡几率提高 <DF3>{{12%}}"), which the item's own lines do not carry.
+    /// </summary>
+    static List<string> Words(Func<string, StatDescription?> describe, CraftMod mod, IReadOnlyList<int>? values) =>
+        [.. ModText.Lines(mod, describe, values).Where(l => l.Length > 0).Select(Plain).Select(Worded)];
+
     /// <summary>The state an item's line stands for ("Corrupted", "Shaper Item" …), or null.</summary>
     static string? State(string line)
     {
         string state = line.EndsWith(" Item", StringComparison.OrdinalIgnoreCase) ? line[..^" Item".Length] : line;
         state = state.ToLowerInvariant();
+        if (ChineseStates.TryGetValue(state.Replace(" ", ""), out string? english)) return english;
         return state is "corrupted" or "mirrored" or "split" or "synthesised" || Influences.Contains(state) ? state : null;
+    }
+
+    /// <summary>
+    /// The line without the client's drawing markup: a colour tag around a value keeps the value, a name with its internal
+    /// id keeps the words. Both come with a copied item in Chinese; English text has neither, and is returned as it is.
+    /// </summary>
+    internal static string Plain(string line)
+    {
+        if (line.IndexOfAny(['<', '[']) < 0) return line;
+        line = Markup.Replace(line, m => m.Groups[1].Value);
+        line = InternalId.Replace(line, m => m.Groups[1].Value);
+        return ColourTag.Replace(line, "").Trim();
     }
 
     /// <summary>The base the line names: exactly, without "Superior" or "Synthesised", or the longest base name in it (a
     /// magic item's name has its affixes around the base).</summary>
-    static CraftBase? FindBase(CrafterCatalog catalog, string line)
+    internal static CraftBase? FindBase(CrafterCatalog catalog, string line)
     {
-        foreach (string word in (string[])["Superior ", "Synthesised "])
+        line = Plain(line);
+        foreach (string word in (string[])["Superior ", "Synthesised ", "精良 ", "精 良 ", "已腐化 "])
             if (line.StartsWith(word, StringComparison.OrdinalIgnoreCase)) line = line[word.Length..];
-        return catalog.Bases.FirstOrDefault(b => string.Equals(b.Name, line, StringComparison.OrdinalIgnoreCase))
-            ?? catalog.Bases.Where(b => Regex.IsMatch(line, $@"(^|\s){Regex.Escape(b.Name)}($|\s)", RegexOptions.IgnoreCase))
-                .OrderByDescending(b => b.Name.Length).FirstOrDefault();
+        if (catalog.Bases.FirstOrDefault(b => string.Equals(b.Name, line, StringComparison.OrdinalIgnoreCase)) is { } exact) return exact;
+        // A Chinese name is not "separated by spaces" the way an English one is: any base whose name the line holds.
+        var found = catalog.Bases.Where(b => Regex.IsMatch(line, $@"(^|\s){Regex.Escape(b.Name)}($|\s)", RegexOptions.IgnoreCase))
+            .OrderByDescending(b => b.Name.Length).FirstOrDefault();
+        return found ?? catalog.Bases.Where(b => b.Name.Length > 1 && line.Contains(b.Name, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(b => b.Name.Length).FirstOrDefault();
     }
 
     /// <summary>The two Words.dat keys a rare's name is made of, or null when it is not two of the game's words.</summary>
@@ -401,10 +562,10 @@ static class ItemImport
     static bool Same(Shape a, Shape b) => a.Numbers.Length == b.Numbers.Length && string.Equals(a.Words, b.Words, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Whether the game showed these lines with the mod's own ranges: then it is that tier.</summary>
-    static bool SameRanges(CrafterCatalog catalog, CraftMod mod, List<ModLine> window)
+    static bool SameRanges(CrafterCatalog catalog, Func<string, StatDescription?> describe, CraftMod mod, List<ModLine> window)
     {
         if (window.Any(l => l.Range is null)) return false;
-        var mine = catalog.Lines(mod).Where(l => l.Length > 0).Select(l => l.ToLowerInvariant()).Order(StringComparer.Ordinal);
+        var mine = Words(describe, mod, null).Where(l => l.Length > 0).Select(l => l.ToLowerInvariant()).Order(StringComparer.Ordinal);
         return mine.SequenceEqual(window.Select(l => l.Range!.ToLowerInvariant()).Order(StringComparer.Ordinal));
     }
 
@@ -415,10 +576,10 @@ static class ItemImport
     /// count. Values outside a mod's ranges are tried only when none in them comes within 1 (PoB rolls 7.5 between two
     /// whole numbers), and then come after the mods that give the line within theirs.
     /// </summary>
-    static void Match(CrafterCatalog catalog, List<ModLine> lines, string section, List<CraftedMod> into, Action<int, ImportStatus, string> note,
+    static void Match(CrafterCatalog catalog, Func<string, StatDescription?> describe, List<ModLine> lines, string section, List<CraftedMod> into, Action<int, ImportStatus, string> note,
         Func<CraftMod, ModLine, int> rank)
     {
-        var index = IndexOf(catalog);
+        var index = IndexOf(catalog, describe);
         int i = 0;
         while (i < lines.Count)
         {
@@ -431,15 +592,15 @@ static class ItemImport
                 if (block > 0 ? count != block : i + count > lines.Count) continue;
                 var window = lines.GetRange(i, count);
                 var shapes = window.Select(l => l.Shape).ToList();
-                var (values, distance) = Solve(catalog, mod, shapes, [.. mod.Stats.Select(s => Math.Max(s.Min, s.Max))], 0);
-                if (!double.IsInfinity(distance)) found.Add(new Candidate(mod, values, distance, false, rank(mod, line), count, shapes, SameRanges(catalog, mod, window)));
+                var (values, distance) = Solve(catalog, describe, mod, shapes, [.. mod.Stats.Select(s => Math.Max(s.Min, s.Max))], 0);
+                if (!double.IsInfinity(distance)) found.Add(new Candidate(mod, values, distance, false, rank(mod, line), count, shapes, SameRanges(catalog, describe, mod, window)));
             }
             if (found.Any(f => f.Ranges)) found.RemoveAll(f => !f.Ranges);
             if (found.Count > 0 && found.Min(f => f.Distance) >= 1)
                 foreach (var f in found.OrderBy(f => (f.Rank, -f.Count)).ToList())
                 {
                     int wider = (int)Math.Min(1_000_000, f.Window.SelectMany(w => w.Numbers).Select(Math.Abs).DefaultIfEmpty(0).Max() * 1000 + 100);
-                    var (values, distance) = Solve(catalog, f.Mod, f.Window, [.. f.Values], wider);
+                    var (values, distance) = Solve(catalog, describe, f.Mod, f.Window, [.. f.Values], wider);
                     if (distance < f.Distance) found.Add(f with { Values = values, Distance = distance, Outside = true });
                     if (distance == 0) break;
                 }
@@ -460,9 +621,9 @@ static class ItemImport
     /// <summary>The values nearest these lines, in the mod's ranges widened by <paramref name="wider"/> on each side: a
     /// stat at a time from <paramref name="values"/>, its whole range tried (in steps first when it is wide), twice over.
     /// Infinity when the mod never words them so.</summary>
-    static (int[] Values, double Distance) Solve(CrafterCatalog catalog, CraftMod mod, IReadOnlyList<Shape> lines, int[] values, int wider)
+    static (int[] Values, double Distance) Solve(CrafterCatalog catalog, Func<string, StatDescription?> describe, CraftMod mod, IReadOnlyList<Shape> lines, int[] values, int wider)
     {
-        double best = Distance(catalog, mod, values, lines);
+        double best = Distance(catalog, describe, mod, values, lines);
         for (int pass = 0; pass < 2 && best > 0; pass++)
             for (int s = 0; s < values.Length && best > 0; s++)
             {
@@ -474,7 +635,7 @@ static class ItemImport
                     for (int v = Math.Max(lo, keep - step * 500); v <= Math.Min(hi, keep + step * 500); v += step)
                     {
                         values[s] = v;
-                        double d = Distance(catalog, mod, values, lines);
+                        double d = Distance(catalog, describe, mod, values, lines);
                         if (d < best) { best = d; keep = v; }
                     }
                     values[s] = keep;
@@ -486,9 +647,9 @@ static class ItemImport
 
     /// <summary>How far the mod's lines with these values are from the item's: the difference of their numbers, infinity
     /// when their words differ.</summary>
-    static double Distance(CrafterCatalog catalog, CraftMod mod, int[] values, IReadOnlyList<Shape> lines)
+    static double Distance(CrafterCatalog catalog, Func<string, StatDescription?> describe, CraftMod mod, int[] values, IReadOnlyList<Shape> lines)
     {
-        var mine = catalog.Lines(mod, values).Where(l => l.Length > 0).ToList();
+        var mine = Words(describe, mod, values).Where(l => l.Length > 0).ToList();
         if (mine.Count != lines.Count) return double.PositiveInfinity;
         var used = new bool[lines.Count];
         double total = 0;
@@ -504,22 +665,23 @@ static class ItemImport
     }
 
     static readonly Lock IndexLock = new();
-    static (CrafterCatalog Catalog, Dictionary<string, List<(CraftMod, int)>> Index)? _index;
+    static (CrafterCatalog Catalog, Func<string, StatDescription?> Describe, Dictionary<string, List<(CraftMod, int)>> Index)? _index;
 
     /// <summary>Every mod by the words of each of its lines (at its highest and lowest values, which may word it apart:
-    /// "increased" and "reduced"), with how many lines it has. Made once per catalog.</summary>
-    static Dictionary<string, List<(CraftMod Mod, int Count)>> IndexOf(CrafterCatalog catalog)
+    /// "increased" and "reduced"), with how many lines it has. Made once per catalog and set of descriptions: an item in
+    /// Chinese is read against the Chinese wording, so its index is a different one.</summary>
+    static Dictionary<string, List<(CraftMod Mod, int Count)>> IndexOf(CrafterCatalog catalog, Func<string, StatDescription?> describe)
     {
         lock (IndexLock)
         {
-            if (_index is { } cached && cached.Catalog == catalog) return cached.Index;
+            if (_index is { } cached && cached.Catalog == catalog && cached.Describe == describe) return cached.Index;
             var index = new Dictionary<string, List<(CraftMod, int)>>(StringComparer.Ordinal);
             foreach (var mod in catalog.Mods.Values)
             {
                 var seen = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var values in (int[][])[[.. mod.Stats.Select(s => Math.Max(s.Min, s.Max))], [.. mod.Stats.Select(s => Math.Min(s.Min, s.Max))]])
                 {
-                    var lines = catalog.Lines(mod, values).Where(l => l.Length > 0).ToList();
+                    var lines = Words(describe, mod, values).Where(l => l.Length > 0).ToList();
                     foreach (string line in lines)
                     {
                         string words = ShapeOf(line).Words.ToLowerInvariant();
@@ -529,7 +691,7 @@ static class ItemImport
                     }
                 }
             }
-            _index = (catalog, index);
+            _index = (catalog, describe, index);
             return index;
         }
     }

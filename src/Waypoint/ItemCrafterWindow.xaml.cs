@@ -1033,17 +1033,18 @@ public partial class ItemCrafterWindow : FormWindow
     }
 
     /// <summary>An item pasted as text (<see cref="ItemImportWindow"/>), as a new unsaved item; the clipboard's text is
-    /// put in when it looks like an item.</summary>
+    /// put in when it looks like an item, in English or in Chinese.</summary>
     void ImportItem(object sender, RoutedEventArgs e)
     {
         if (_catalog is null) return;
         string text = "";
         try
         {
-            if (Clipboard.ContainsText() && Clipboard.GetText() is { } clipboard && clipboard.Contains("Rarity:", StringComparison.OrdinalIgnoreCase)) text = clipboard;
+            if (Clipboard.ContainsText() && Clipboard.GetText() is { } clipboard
+                && (clipboard.Contains("Rarity:", StringComparison.OrdinalIgnoreCase) || clipboard.Contains("稀 有 度") || clipboard.Contains("稀有度"))) text = clipboard;
         }
         catch (System.Runtime.InteropServices.ExternalException) { }
-        var dialog = new ItemImportWindow(this, _catalog, text);
+        var dialog = new ItemImportWindow(this, _catalog, text, _display);
         if (dialog.ShowDialog() != true || dialog.Imported is not { } imported) return;
         Open(imported.Item);
         int left = imported.Unmatched.Count;
